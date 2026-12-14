@@ -1,343 +1,126 @@
-const state = {
-  context: null,
-  master: null,
-  muted: false,
-  ambienceRequested: false,
-  ambienceNodes: null,
-  noiseBuffer: null,
-};
+// Synthesized sound effects for Lantern Cove. No audio assets: every sound
+// is oscillators and filtered noise through one master gain. The context is
+// created lazily on the first user gesture (unlock) to satisfy autoplay rules.
 
-function getContext() {
-  if (state.context) return state.context;
+let ctx = null;
+let master = null;
+let muted = false;
+let ambienceOn = false;
 
-  try {
-    const AudioContextClass = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContextClass) return null;
-
-    const context = new AudioContextClass();
-    const master = context.createGain();
-    master.gain.value = state.muted ? 0 : 0.7;
-    master.connect(context.destination);
-
-    state.context = context;
-    state.master = master;
-    return context;
-  } catch {
-    return null;
-  }
+function ensure() {
+  if (ctx) return true;
+  const AC = window.AudioContext || window.webkitAudioContext;
+  if (!AC) return false;
+  ctx = new AC();
+  master = ctx.createGain();
+  master.gain.value = muted ? 0 : 0.5;
+  master.connect(ctx.destination);
+  return true;
 }
 
-function outputGain() {
-  const context = getContext();
-  if (!context || !state.master || state.muted) return null;
-
-  const gain = context.createGain();
-  gain.connect(state.master);
-  return gain;
+function tone(freq, dur, { type = 'sine', gain = 0.2, slideTo = null, delay = 0 } = {}) {
+  if (!ctx) return;
+  const t0 = ctx.currentTime + delay;
+  const osc = ctx.createOscillator();
+  const g = ctx.createGain();
+  osc.type = type;
+  osc.frequency.setValueAtTime(freq, t0);
+  if (slideTo) osc.frequency.exponentialRampToValueAtTime(Math.max(20, slideTo), t0 + dur);
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(gain, t0 + 0.012);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  osc.connect(g).connect(master);
+  osc.start(t0);
+  osc.stop(t0 + dur + 0.05);
 }
 
-function envelope(gain, start, peak, attack, decay, duration, sustain = 0) {
-  const now = start;
-  gain.gain.setValueAtTime(0.0001, now);
-  gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, peak), now + attack);
-  if (sustain > 0) {
-    gain.gain.exponentialRampToValueAtTime(Math.max(0.0002, sustain), now + attack + decay);
-    gain.gain.setValueAtTime(Math.max(0.0002, sustain), now + duration * 0.72);
-  } else {
-    gain.gain.exponentialRampToValueAtTime(0.0002, now + attack + decay);
-  }
-  gain.gain.exponentialRampToValueAtTime(0.0001, now + duration);
-}
-
-function tone({
-  frequency = 440,
-  endFrequency = frequency,
-  type = "sine",
-  volume = 0.15,
-  attack = 0.02,
-  decay = 0.12,
-  duration = 0.2,
-  at = 0,
-  filter = null,
-} = {}) {
-  const context = getContext();
-  const gain = outputGain();
-  if (!context || !gain) return;
-
-  try {
-    const now = context.currentTime + at;
-    const oscillator = context.createOscillator();
-    oscillator.type = type;
-    oscillator.frequency.setValueAtTime(Math.max(20, frequency), now);
-    if (endFrequency !== frequency) {
-      oscillator.frequency.exponentialRampToValueAtTime(Math.max(20, endFrequency), now + duration);
-    }
-
-    let destination = gain;
-    if (filter) {
-      const lowpass = context.createBiquadFilter();
-      lowpass.type = filter.type || "lowpass";
-      lowpass.frequency.setValueAtTime(filter.frequency || 1800, now);
-      lowpass.Q.value = filter.q || 0.7;
-      oscillator.connect(lowpass);
-      lowpass.connect(gain);
-      destination = lowpass;
-    } else {
-      oscillator.connect(gain);
-    }
-
-    envelope(gain, now, volume, attack, decay, duration);
-    oscillator.start(now);
-    oscillator.stop(now + duration + 0.03);
-    oscillator.onended = () => {
-      try {
-        oscillator.disconnect();
-        if (destination !== gain) destination.disconnect();
-        gain.disconnect();
-      } catch {}
-    };
-  } catch {}
-}
-
-function getNoiseBuffer(context) {
-  if (state.noiseBuffer && state.noiseBuffer.sampleRate === context.sampleRate) {
-    return state.noiseBuffer;
-  }
-
-  try {
-    const length = Math.max(1, Math.floor(context.sampleRate * 1.5));
-    const buffer = context.createBuffer(1, length, context.sampleRate);
-    const data = buffer.getChannelData(0);
-
-    for (let i = 0; i < length; i += 1) {
-      data[i] = (Math.random() * 2 - 1) * (1 - i / length * 0.15);
-    }
-
-    state.noiseBuffer = buffer;
-    return buffer;
-  } catch {
-    return null;
-  }
-}
-
-function noise({
-  volume = 0.12,
-  duration = 0.25,
-  at = 0,
-  frequency = 1200,
-  endFrequency = frequency,
-  type = "lowpass",
-  q = 0.7,
-} = {}) {
-  const context = getContext();
-  const gain = outputGain();
-  if (!context || !gain) return;
-
-  try {
-    const buffer = getNoiseBuffer(context);
-    if (!buffer) return;
-
-    const now = context.currentTime + at;
-    const source = context.createBufferSource();
-    source.buffer = buffer;
-
-    const filter = context.createBiquadFilter();
-    filter.type = type;
-    filter.frequency.setValueAtTime(Math.max(30, frequency), now);
-    if (endFrequency !== frequency) {
-      filter.frequency.exponentialRampToValueAtTime(Math.max(30, endFrequency), now + duration);
-    }
-    filter.Q.value = q;
-
-    source.connect(filter);
-    filter.connect(gain);
-    envelope(gain, now, volume, 0.015, duration * 0.7, duration);
-    source.start(now);
-    source.stop(now + duration + 0.03);
-    source.onended = () => {
-      try {
-        source.disconnect();
-        filter.disconnect();
-        gain.disconnect();
-      } catch {}
-    };
-  } catch {}
-}
-
-function stopAmbience() {
-  if (!state.ambienceNodes) return;
-  const { oscillators, gains, filters } = state.ambienceNodes;
-  const context = state.context;
-
-  try {
-    const now = context ? context.currentTime : 0;
-    for (const gain of gains) {
-      gain.gain.cancelScheduledValues(now);
-      gain.gain.setTargetAtTime(0.0001, now, 0.2);
-    }
-    for (const oscillator of oscillators) {
-      oscillator.stop(now + 0.8);
-    }
-    setTimeout(() => {
-      for (const node of [...oscillators, ...gains, ...filters]) {
-        try {
-          node.disconnect();
-        } catch {}
-      }
-    }, 1000);
-  } catch {}
-
-  state.ambienceNodes = null;
-}
-
-function beginAmbience() {
-  const context = state.context;
-  if (!context || state.muted || state.ambienceNodes || !state.ambienceRequested) return;
-
-  try {
-    const oscillators = [];
-    const gains = [];
-    const filters = [];
-
-    for (const [frequency, volume] of [[110, 0.014], [164.81, 0.008]]) {
-      const oscillator = context.createOscillator();
-      const gain = context.createGain();
-      const filter = context.createBiquadFilter();
-
-      oscillator.type = "sine";
-      oscillator.frequency.value = frequency;
-      filter.type = "lowpass";
-      filter.frequency.value = 360;
-      gain.gain.value = volume;
-
-      oscillator.connect(filter);
-      filter.connect(gain);
-      gain.connect(state.master);
-      oscillator.start();
-
-      oscillators.push(oscillator);
-      gains.push(gain);
-      filters.push(filter);
-    }
-
-    state.ambienceNodes = { oscillators, gains, filters };
-  } catch {}
-}
-
-function playCatchJingle(rarity = 1) {
-  const tier = Math.max(1, Math.min(5, Math.floor(Number(rarity) || 1)));
-  const roots = [523.25, 587.33, 659.25, 783.99, 880];
-  const root = roots[tier - 1];
-  const notes = tier >= 4
-    ? [root, root * 1.25, root * 1.5, root * 2]
-    : [root, root * 1.25, root * 1.5];
-
-  notes.forEach((frequency, index) => {
-    tone({
-      frequency,
-      endFrequency: frequency * 1.015,
-      type: index === notes.length - 1 ? "sine" : "triangle",
-      volume: tier >= 4 ? 0.12 : 0.095,
-      attack: 0.025,
-      decay: 0.24,
-      duration: tier >= 4 ? 0.55 : 0.38,
-      at: index * 0.095,
-    });
-  });
-
-  if (tier >= 4) {
-    tone({
-      frequency: root * 0.5,
-      type: "sine",
-      volume: 0.07,
-      attack: 0.04,
-      decay: 0.35,
-      duration: 0.7,
-      at: 0.08,
-    });
-  }
+function noise(dur, { gain = 0.2, freq = 800, q = 0.8, delay = 0, slideTo = null } = {}) {
+  if (!ctx) return;
+  const t0 = ctx.currentTime + delay;
+  const len = Math.max(1, Math.floor(ctx.sampleRate * dur));
+  const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+  const data = buffer.getChannelData(0);
+  for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+  const src = ctx.createBufferSource();
+  src.buffer = buffer;
+  const filter = ctx.createBiquadFilter();
+  filter.type = 'bandpass';
+  filter.frequency.setValueAtTime(freq, t0);
+  if (slideTo) filter.frequency.exponentialRampToValueAtTime(slideTo, t0 + dur);
+  filter.Q.value = q;
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0, t0);
+  g.gain.linearRampToValueAtTime(gain, t0 + 0.02);
+  g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+  src.connect(filter).connect(g).connect(master);
+  src.start(t0);
 }
 
 export const sfx = {
   unlock() {
-    const context = getContext();
-    if (!context) return Promise.resolve(false);
-
-    try {
-      const result = context.state === "suspended" ? context.resume() : Promise.resolve();
-      return Promise.resolve(result)
-        .then(() => {
-          beginAmbience();
-          return true;
-        })
-        .catch(() => false);
-    } catch {
-      return Promise.resolve(false);
-    }
+    if (ensure() && ctx.state === 'suspended') ctx.resume();
   },
-
-  cast() {
-    tone({ frequency: 210, endFrequency: 115, type: "triangle", volume: 0.13, attack: 0.01, decay: 0.16, duration: 0.22 });
-    noise({ volume: 0.055, duration: 0.16, frequency: 1500, endFrequency: 700 });
+  setMuted(m) {
+    muted = !!m;
+    if (master) master.gain.value = muted ? 0 : 0.5;
   },
-
-  splash() {
-    noise({ volume: 0.16, duration: 0.34, frequency: 2200, endFrequency: 420, q: 0.55 });
-    tone({ frequency: 480, endFrequency: 185, type: "sine", volume: 0.075, attack: 0.005, decay: 0.18, duration: 0.28 });
-  },
-
-  bite() {
-    tone({ frequency: 740, endFrequency: 980, type: "sine", volume: 0.13, attack: 0.012, decay: 0.1, duration: 0.17 });
-    tone({ frequency: 1110, endFrequency: 880, type: "triangle", volume: 0.07, attack: 0.01, decay: 0.1, duration: 0.15, at: 0.09 });
-  },
-
-  hook() {
-    tone({ frequency: 360, endFrequency: 720, type: "triangle", volume: 0.14, attack: 0.012, decay: 0.16, duration: 0.23 });
-    tone({ frequency: 920, endFrequency: 680, type: "sine", volume: 0.055, attack: 0.008, decay: 0.1, duration: 0.14, at: 0.045 });
-  },
-
-  reelTick() {
-    tone({ frequency: 880, endFrequency: 640, type: "square", volume: 0.035, attack: 0.003, decay: 0.045, duration: 0.06 });
-  },
-
-  catchJingle(rarity) {
-    playCatchJingle(rarity);
-  },
-
-  coin() {
-    tone({ frequency: 1320, endFrequency: 1760, type: "sine", volume: 0.095, attack: 0.008, decay: 0.13, duration: 0.19 });
-    tone({ frequency: 1980, endFrequency: 1650, type: "sine", volume: 0.045, attack: 0.008, decay: 0.1, duration: 0.14, at: 0.075 });
-  },
-
-  ui() {
-    tone({ frequency: 560, endFrequency: 680, type: "sine", volume: 0.055, attack: 0.008, decay: 0.08, duration: 0.12 });
-  },
-
-  snap() {
-    noise({ volume: 0.19, duration: 0.28, frequency: 1800, endFrequency: 180, q: 1.4 });
-    tone({ frequency: 260, endFrequency: 55, type: "sawtooth", volume: 0.12, attack: 0.004, decay: 0.17, duration: 0.24 });
-  },
-
   startAmbience() {
-    state.ambienceRequested = true;
-    beginAmbience();
-  },
-
-  setMuted(muted) {
-    state.muted = Boolean(muted);
-
-    if (state.master && state.context) {
-      try {
-        const now = state.context.currentTime;
-        state.master.gain.cancelScheduledValues(now);
-        state.master.gain.setTargetAtTime(state.muted ? 0 : 0.7, now, 0.035);
-      } catch {}
+    if (!ensure() || ambienceOn) return;
+    ambienceOn = true;
+    // Gentle looping water: filtered noise with a slow LFO on the gain.
+    const len = ctx.sampleRate * 3;
+    const buffer = ctx.createBuffer(1, len, ctx.sampleRate);
+    const data = buffer.getChannelData(0);
+    let last = 0;
+    for (let i = 0; i < len; i++) {
+      const white = Math.random() * 2 - 1;
+      last = (last + 0.02 * white) / 1.02;
+      data[i] = last * 3.2;
     }
-
-    if (state.muted) {
-      stopAmbience();
-    } else {
-      beginAmbience();
+    const src = ctx.createBufferSource();
+    src.buffer = buffer;
+    src.loop = true;
+    const filter = ctx.createBiquadFilter();
+    filter.type = 'lowpass';
+    filter.frequency.value = 420;
+    const g = ctx.createGain();
+    g.gain.value = 0.05;
+    const lfo = ctx.createOscillator();
+    lfo.frequency.value = 0.13;
+    const lfoGain = ctx.createGain();
+    lfoGain.gain.value = 0.025;
+    lfo.connect(lfoGain).connect(g.gain);
+    src.connect(filter).connect(g).connect(master);
+    src.start();
+    lfo.start();
+  },
+  cast() { noise(0.35, { gain: 0.12, freq: 1400, slideTo: 500, q: 1.4 }); },
+  splash() {
+    noise(0.3, { gain: 0.22, freq: 900, slideTo: 300, q: 0.7 });
+    tone(320, 0.18, { type: 'sine', gain: 0.06, slideTo: 140 });
+  },
+  bite() {
+    tone(880, 0.09, { type: 'triangle', gain: 0.16 });
+    tone(1320, 0.12, { type: 'triangle', gain: 0.16, delay: 0.09 });
+    noise(0.18, { gain: 0.14, freq: 1100, slideTo: 400 });
+  },
+  hook() { tone(520, 0.14, { type: 'triangle', gain: 0.18, slideTo: 900 }); },
+  reelTick() { tone(1900 + Math.random() * 500, 0.03, { type: 'square', gain: 0.025 }); },
+  snap() {
+    noise(0.12, { gain: 0.25, freq: 2600, q: 2 });
+    tone(700, 0.25, { type: 'sawtooth', gain: 0.08, slideTo: 120 });
+  },
+  catchJingle(rarity = 1) {
+    const base = [523, 659, 784, 1047];
+    base.forEach((f, i) => tone(f, 0.32, { type: 'triangle', gain: 0.16, delay: i * 0.11 }));
+    if (rarity >= 4) {
+      [1319, 1568, 2093].forEach((f, i) =>
+        tone(f, 0.5, { type: 'sine', gain: 0.14, delay: 0.45 + i * 0.13 }));
     }
   },
+  coin() {
+    tone(1568, 0.08, { type: 'square', gain: 0.05 });
+    tone(2093, 0.16, { type: 'square', gain: 0.05, delay: 0.07 });
+  },
+  ui() { tone(660, 0.06, { type: 'triangle', gain: 0.08 }); },
 };
