@@ -1,898 +1,580 @@
+// Lantern Cove game logic: input, state machine, fish behaviour, the reel
+// fight, economy and shot staging. Rendering lives in render.js, data in
+// config.js, synthesized sound in audio.js.
+
 import { SPECIES, UPGRADES, SPOTS, DAY_LENGTH_SEC } from './config.js';
 import { sfx } from './audio.js';
 import { drawScene, SHOP_ROWS } from './render.js';
 
-const canvas = document.getElementById('game');
-const ctx = canvas.getContext('2d', { alpha: false });
 const VW = 1280;
 const VH = 720;
-const WATER_Y = 430;
-const clamp = (v, min, max) => Math.max(min, Math.min(max, v));
-const lerp = (a, b, n) => a + (b - a) * n;
+const SURFACE = 430;
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+const clamp = (n, a, b) => Math.max(a, Math.min(b, n));
+const mix = (a, b, t) => a + (b - a) * t;
+const rand = (a, b) => a + Math.random() * (b - a);
 
 const S = {
   mode: 'title',
-  prevMode: 'title',
-  w: VW,
-  h: VH,
-  mouse: { x: 640, y: 520, down: false },
+  prevMode: 'aim',
+  day: 1,
+  dayT: 0.04,
+  dayClock: 0,
+  spot: 0,
+  coins: 25,
+  caught: [],
+  totalEarned: 0,
+  gear: { rod: 0, bait: 0, line: 0 },
+  mouse: { x: 800, y: 520, down: false },
+  aimX: 820,
+  aimY: 540,
+  charging: false,
   power: 0,
   powerDir: 1,
-  castT: 0,
+  castAnim: null,
   bobber: { x: 0, y: 0, active: false },
   fish: [],
   hooked: null,
-  biteTimer: 0,
-  coins: 0,
-  caught: [],
-  totalEarned: 0,
-  dayT: 0,
-  spot: 0,
-  gear: { rod: 0, bait: 0, line: 0 },
+  wait: null,
+  catchCard: null,
   particles: [],
   ripples: [],
   message: '',
   messageT: 0,
-  catchCard: null,
-  keys: {},
-  seedRand: 1,
-  charging: false,
-  aimX: 900,
-  aimY: 520,
   muted: false,
-  day: 1,
-  bestCatch: null
+  shot: null,
 };
 
-window.__game = S;
-
-let pixelRatio = 1;
-let scale = 1;
-let offsetX = 0;
-let offsetY = 0;
-let frameTime = 0;
-let shotMode = null;
-let shotSeed = 1;
-let shotClock = 0;
-let waitTimer = 0;
-let nibbleCount = 0;
-let nibbleTimer = 0;
-let biteWindow = 0;
-let fishApproach = -1;
-let surgeTimer = 0;
-let surgeLeft = 0;
-let fightPulse = 0;
-let spaceHeld = false;
-let justStarted = false;
-let ambienceStarted = false;
-
-function resize() {
-  const rect = canvas.getBoundingClientRect();
-  pixelRatio = Math.max(1, Math.min(3, window.devicePixelRatio || 1));
-  canvas.width = Math.max(1, Math.round(rect.width * pixelRatio));
-  canvas.height = Math.max(1, Math.round(rect.height * pixelRatio));
-  scale = Math.min(canvas.width / VW, canvas.height / VH);
-  offsetX = (canvas.width - VW * scale) / 2;
-  offsetY = (canvas.height - VH * scale) / 2;
+function say(msg, seconds = 2.4) {
+  S.message = msg;
+  S.messageT = seconds;
+  if (statusEl) statusEl.textContent = msg;
 }
 
-window.addEventListener('resize', resize);
-resize();
-
-function pointerPosition(event) {
-  const rect = canvas.getBoundingClientRect();
-  const px = (event.clientX - rect.left) * pixelRatio;
-  const py = (event.clientY - rect.top) * pixelRatio;
-  return {
-    x: clamp((px - offsetX) / scale, 0, VW),
-    y: clamp((py - offsetY) / scale, 0, VH)
-  };
-}
-
-function rand() {
-  let x = S.seedRand >>> 0;
-  x ^= x << 13;
-  x ^= x >>> 17;
-  x ^= x << 5;
-  S.seedRand = x >>> 0 || 1;
-  return S.seedRand / 4294967296;
-}
-
-function randomRange(min, max) {
-  return min + rand() * (max - min);
-}
-
-function setSeed(seed) {
-  S.seedRand = (Number(seed) >>> 0) || 1;
-}
-
-function safeSound(name, ...args) {
-  if (S.muted || !sfx || typeof sfx[name] !== 'function') return;
-  try {
-    sfx[name](...args);
-  } catch (_) {
-    // Audio is optional and browser audio permissions vary.
-  }
-}
-
-function unlockAudio() {
-  if (S.muted) return;
-  try {
-    if (sfx && typeof sfx.unlock === 'function') sfx.unlock();
-    if (!ambienceStarted && sfx && typeof sfx.startAmbience === 'function') {
-      sfx.startAmbience();
-      ambienceStarted = true;
-    }
-  } catch (_) {
-    // The game remains playable when audio is unavailable.
-  }
-}
-
-function currentSpot() {
-  return SPOTS[S.spot] || SPOTS[0] || { deepBias: 0.5 };
-}
-
-function setMessage(text, duration = 1.8) {
-  S.message = text;
-  S.messageT = duration;
-}
-
-function makeParticle(x, y, color, type = 'splash', count = 1) {
+function splash(x, y, count = 16, color = '#dff2f8') {
   for (let i = 0; i < count; i++) {
     S.particles.push({
-      x,
-      y,
-      vx: randomRange(-95, 95),
-      vy: randomRange(-145, -25),
-      life: randomRange(0.35, 0.85),
-      maxLife: 0.85,
-      size: randomRange(2, type === 'sparkle' ? 6 : 4),
+      x, y,
+      vx: rand(-70, 70),
+      vy: rand(-190, -40),
+      life: rand(0.35, 0.8),
+      maxLife: 0.8,
       color,
-      type
+      size: rand(1.6, 3.6),
+    });
+  }
+  S.ripples.push({ x, y: SURFACE + 4, r: 8, alpha: 0.55 });
+}
+
+function sparkle(x, y, count = 26) {
+  for (let i = 0; i < count; i++) {
+    S.particles.push({
+      x: x + rand(-70, 70),
+      y: y + rand(-40, 40),
+      vx: rand(-24, 24),
+      vy: rand(-70, -18),
+      life: rand(0.6, 1.4),
+      maxLife: 1.4,
+      color: ['#ffe9a8', '#f7c873', '#fff6d8'][i % 3],
+      size: rand(1.8, 3.4),
     });
   }
 }
 
-function addRipple(x, y, strength = 1) {
-  S.ripples.push({ x, y, r: 3, life: 0.8, strength });
-}
-
-function makeFish(sp, x, y, options = {}) {
-  const size = options.size || randomRange(0.72, 1.22);
-  return {
-    sp,
-    x,
-    y,
-    vx: options.vx ?? randomRange(16, 43),
-    dir: options.dir ?? (rand() < 0.5 ? -1 : 1),
-    size,
-    phase: options.phase ?? randomRange(0, Math.PI * 2),
-    state: options.state || 'swim'
-  };
-}
-
-function fillAmbientFish(count = 7) {
-  S.fish = [];
-  for (let i = 0; i < count; i++) {
-    const sp = SPECIES[Math.floor(rand() * SPECIES.length)];
-    S.fish.push(makeFish(
-      sp,
-      randomRange(390, 1210),
-      randomRange(476, 664),
-      { state: 'swim' }
-    ));
-  }
-}
-
-function beginDay() {
-  S.mode = 'aim';
-  S.prevMode = 'aim';
-  S.dayT = 0;
-  S.bobber.active = false;
-  S.hooked = null;
-  S.catchCard = null;
-  S.power = 0;
-  S.charging = false;
-  S.caught = [];
-  S.fish = [];
-  fillAmbientFish();
-  waitTimer = randomRange(2.4, 5.2);
-  nibbleCount = 0;
-  S.message = `Day ${S.day} · ${currentSpot().name || 'Lantern Cove'}`;
-  S.messageT = 2.4;
-}
-
-function startGame() {
-  unlockAudio();
-  beginDay();
-}
-
-function openOverlay(mode) {
-  if (['shop', 'log', 'help'].includes(S.mode)) return;
-  S.prevMode = S.mode;
-  S.mode = mode;
-  S.charging = false;
-  S.mouse.down = false;
-  spaceHeld = false;
-  safeSound('ui');
-}
-
-function closeOverlay() {
-  S.mode = S.prevMode || 'aim';
-  S.prevMode = 'aim';
-  safeSound('ui');
-}
-
-function weightedSpecies(depth) {
-  const baitLuck = (UPGRADES.bait[S.gear.bait] || {}).luck || 0;
-  const deepBias = currentSpot().deepBias ?? 0.5;
-  const candidates = SPECIES.map((sp) => {
-    const rarity = Math.max(1, Number(sp.rarity) || 1);
-    const speciesDepth = sp.depth || 'mid';
-    const desired = depth + deepBias * 0.32;
-    const depthValue = speciesDepth === 'shallow' ? 0.15 : speciesDepth === 'mid' ? 0.5 : 0.9;
-    const match = Math.max(0.13, 1 - Math.abs(desired - depthValue) * 1.2);
-    const base = 1 / Math.pow(rarity, 2.3);
-    const rarityBoost = 1 + baitLuck * Math.max(0, rarity - 1) * 0.065;
-    return { sp, weight: base * match * rarityBoost };
+function pickSpecies(landY) {
+  const depthHere = landY < 520 ? 'shallow' : landY < 615 ? 'mid' : 'deep';
+  const spotBias = SPOTS[S.spot].deepBias;
+  const luck = UPGRADES.bait[S.gear.bait].luck;
+  const weights = SPECIES.map((sp) => {
+    let w = Math.pow(0.42, sp.rarity - 1);
+    if (sp.depth === depthHere) w *= 2.6;
+    else if (sp.depth === 'deep') w *= 0.25 + spotBias * 1.5;
+    else if (sp.depth === 'shallow' && depthHere === 'deep') w *= 0.35;
+    w *= 1 + luck * (sp.rarity - 1) * 1.6;
+    return w;
   });
-  let total = candidates.reduce((sum, item) => sum + item.weight, 0);
-  let roll = rand() * total;
-  for (const item of candidates) {
-    roll -= item.weight;
-    if (roll <= 0) return item.sp;
+  let total = weights.reduce((a, b) => a + b, 0);
+  let roll = Math.random() * total;
+  for (let i = 0; i < SPECIES.length; i++) {
+    roll -= weights[i];
+    if (roll <= 0) return SPECIES[i];
   }
-  return candidates[candidates.length - 1].sp;
+  return SPECIES[0];
 }
 
-function castLine() {
-  if (S.mode !== 'aim') return;
-  unlockAudio();
-  safeSound('cast');
-  const power = clamp(S.power, 0, 1);
-  const reach = (UPGRADES.rod[S.gear.rod] || {}).power || 0;
-  const reachBonus = clamp(Number(reach) * 0.12, 0, 0.24);
-  const fraction = clamp((0.35 + 0.65 * power) * (1 + reachBonus), 0.35, 1);
-  const x = lerp(320, S.aimX, fraction);
-  const y = lerp(WATER_Y + 12, S.aimY, fraction);
-  S.bobber = { x: 320, y: WATER_Y - 18, active: true };
-  S.castT = 0;
-  S.aimX = x;
-  S.aimY = y;
+function spawnAmbient() {
+  S.fish = [];
+  for (let i = 0; i < 8; i++) {
+    const sp = SPECIES[Math.floor(Math.random() * 7)];
+    S.fish.push({
+      sp,
+      x: rand(380, 1240),
+      y: rand(SURFACE + 50, VH - 60),
+      dir: Math.random() < 0.5 ? 1 : -1,
+      size: rand(0.7, 1.15),
+      phase: rand(0, 9),
+      state: 'swim',
+    });
+  }
+}
+
+function startCast() {
+  const rodPower = UPGRADES.rod[S.gear.rod].power;
+  const reach = clamp(0.35 + 0.65 * S.power + rodPower * 0.35, 0.2, 1.12);
+  const landX = clamp(mix(330, S.aimX, reach), 360, 1252);
+  const landY = clamp(mix(SURFACE + 26, S.aimY, reach), SURFACE + 24, VH - 26);
+  S.castAnim = {
+    t: 0,
+    dur: 0.62,
+    fromX: 415,
+    fromY: 212,
+    toX: landX,
+    toY: landY,
+  };
   S.mode = 'cast';
   S.charging = false;
-  S.mouse.down = false;
-  spaceHeld = false;
+  sfx.cast();
 }
 
-function landCast() {
-  S.bobber.x = S.aimX;
-  S.bobber.y = S.aimY;
-  addRipple(S.bobber.x, S.bobber.y, 1.5);
-  makeParticle(S.bobber.x, S.bobber.y, '#c9f5f0', 'splash', 9);
-  safeSound('splash');
-  S.mode = 'wait';
-  waitTimer = randomRange(3.2, 7.2) * (1 - clamp(((UPGRADES.bait[S.gear.bait] || {}).luck || 0) * 0.025, 0, 0.25));
-  nibbleCount = 0;
-  nibbleTimer = 0;
-  fishApproach = -1;
-  S.bobber.active = true;
-}
-
-function startNibble() {
-  if (S.mode !== 'wait') return;
-  nibbleCount++;
-  nibbleTimer = 0.35;
-  S.bobber.y += 3;
-  addRipple(S.bobber.x, S.bobber.y, 0.45);
-  if (nibbleCount >= 2) {
-    S.mode = 'bite';
-    biteWindow = 0.92;
-    S.biteTimer = biteWindow;
-    S.bobber.y += 8;
-    makeParticle(S.bobber.x, WATER_Y - 2, '#fff1a3', 'splash', 8);
-    safeSound('bite');
+function beginWait() {
+  const sp = pickSpecies(S.bobber.y);
+  const luck = UPGRADES.bait[S.gear.bait].luck;
+  S.wait = {
+    sp,
+    timer: rand(2.2, 6.5) * (1 - luck * 0.45),
+    nibbles: 0,
+    phase: 'approach',
+    biteWindow: 0,
+  };
+  // Send one ambient fish toward the bobber as the interested party.
+  const f = S.fish[0];
+  if (f) {
+    f.sp = sp;
+    f.state = 'approach';
   }
+  S.mode = 'wait';
 }
 
 function hookFish() {
-  if (S.mode !== 'bite') return;
-  const depth = clamp((S.bobber.y - WATER_Y) / 250 + 0.4, 0, 1);
-  const sp = weightedSpecies(depth);
-  const kg = Math.round(randomRange(sp.minKg, sp.maxKg) * 100) / 100;
-  const strength = Number(sp.strength) || 1;
+  const sp = S.wait.sp;
+  const kg = rand(sp.minKg, sp.maxKg);
+  const price = Math.max(1, Math.round(sp.price * (0.55 + (kg / sp.maxKg) * 0.95)));
   S.hooked = {
     sp,
     kg,
-    dist: 0.88,
-    tension: 0.22,
-    stamina: clamp(0.55 + strength * 0.08, 0.35, 1),
-    surge: false
+    price,
+    dist: clamp((S.bobber.x - 330) / 920, 0.18, 1),
+    tension: 0.3,
+    stamina: 0.55 + sp.strength * 0.75,
+    x: S.bobber.x,
+    y: Math.min(S.bobber.y + 26, VH - 70),
+    surgeT: rand(0.8, 1.6),
+    surging: 0,
+    reelTickT: 0,
   };
-  fishApproach = -1;
   S.mode = 'reel';
-  S.bobber.y = WATER_Y - 1;
-  surgeTimer = randomRange(1.4, 2.8);
-  surgeLeft = 0;
-  fightPulse = 0;
-  safeSound('hook');
-  setMessage(`${sp.name} is on the line!`, 1.8);
-}
-
-function loseBite() {
-  S.mode = 'wait';
-  S.bobber.y = S.aimY;
-  waitTimer = randomRange(2.2, 4.6);
-  nibbleCount = 0;
-  fishApproach = -1;
-  makeParticle(S.bobber.x, WATER_Y - 3, '#d2f3ec', 'splash', 5);
-  setMessage('It slipped away…', 1.4);
-}
-
-function snapLine() {
-  if (!S.hooked) return;
-  makeParticle(S.bobber.x, WATER_Y - 2, '#efffff', 'splash', 14);
-  addRipple(S.bobber.x, WATER_Y, 1.2);
-  safeSound('snap');
-  S.hooked = null;
-  S.bobber.y = S.aimY;
-  S.mode = 'wait';
-  waitTimer = randomRange(3, 5);
-  nibbleCount = 0;
-  setMessage('The line snapped!', 2);
+  S.bobber.active = false;
+  splash(S.hooked.x, SURFACE + 2, 22);
+  sfx.hook();
+  sfx.splash();
+  say(`${sp.name} on the line!`, 1.6);
 }
 
 function landFish() {
-  const caught = S.hooked;
-  if (!caught) return;
-  const price = Math.max(1, Math.round((Number(caught.sp.price) || 0) * caught.kg));
+  const h = S.hooked;
   const entry = {
-    name: caught.sp.name,
-    kg: caught.kg,
-    price,
-    rarity: caught.sp.rarity,
-    sp: caught.sp
+    sp: h.sp,
+    name: h.sp.name,
+    kg: h.kg,
+    price: h.price,
+    rarity: h.sp.rarity,
+    day: S.day,
   };
   S.caught.push(entry);
-  S.coins += price;
-  S.totalEarned += price;
-  if (!S.bestCatch || entry.price > S.bestCatch.price) S.bestCatch = entry;
-  S.catchCard = { sp: caught.sp, kg: caught.kg, price, rarity: caught.sp.rarity, t: 0 };
+  S.coins += h.price;
+  S.totalEarned += h.price;
+  S.catchCard = { sp: h.sp, kg: h.kg, price: h.price };
   S.mode = 'caught';
-  S.bobber.y = WATER_Y - 18;
-  makeParticle(S.bobber.x, WATER_Y - 10, caught.sp.color || '#ffd879', 'sparkle', 22);
-  makeParticle(320, 270, '#ffd66e', 'coin', 9);
-  safeSound('catchJingle', caught.sp.rarity);
+  sparkle(640, 262, h.sp.rarity >= 4 ? 46 : 24);
+  sfx.catchJingle(h.sp.rarity);
+  setTimeout(() => sfx.coin(), 420);
+  say(`Caught a ${h.sp.name}!`, 2.6);
+  S.hooked = null;
 }
 
-function advanceAfterCatch() {
-  S.catchCard = null;
+function loseFish(reason) {
+  splash(S.hooked ? S.hooked.x : S.bobber.x, SURFACE + 2, 18);
   S.hooked = null;
   S.bobber.active = false;
   S.mode = 'aim';
-  S.power = 0;
-  S.charging = false;
-  S.mouse.down = false;
-  spaceHeld = false;
-  waitTimer = randomRange(3, 5);
-  fillAmbientFish();
+  say(reason, 2.6);
 }
 
-function endDay() {
-  S.mode = 'dayend';
-  S.prevMode = 'dayend';
-  S.dayT = 1;
-  S.charging = false;
-  S.mouse.down = false;
-  spaceHeld = false;
-  safeSound('ui');
+function openOverlay(mode) {
+  if (['shop', 'log', 'help'].includes(S.mode)) {
+    S.mode = S.prevMode;
+    return;
+  }
+  S.prevMode = S.mode === 'title' ? 'aim' : S.mode;
+  S.mode = mode;
+  sfx.ui();
 }
 
-function nextDay() {
-  S.day++;
-  beginDay();
+function buyGear(gear) {
+  const tiers = UPGRADES[gear];
+  const next = tiers[S.gear[gear] + 1];
+  if (!next) { say('Already the best in the cove.'); return; }
+  if (S.coins < next.cost) {
+    say(`Need ${next.cost} coins for the ${next.name}.`);
+    return;
+  }
+  S.coins -= next.cost;
+  S.gear[gear] += 1;
+  sfx.coin();
+  say(`${next.name} is yours!`);
 }
 
-function updateFish(dt) {
-  const hookedIndex = fishApproach;
-  S.fish.forEach((fish, index) => {
-    fish.phase += dt * (1.2 + fish.vx * 0.012);
-    if (fish.state === 'approach' && index === hookedIndex) {
-      fish.x = lerp(fish.x, S.bobber.x - 18, Math.min(1, dt * 1.6));
-      fish.y = lerp(fish.y, S.bobber.y + 44, Math.min(1, dt * 1.3));
-      return;
+function update(dt, t) {
+  // Ambient fish always swim, even behind panels.
+  for (const f of S.fish) {
+    if (f.state === 'approach' && S.wait && (S.mode === 'wait' || S.mode === 'bite')) {
+      const tx = S.bobber.x + Math.sin(t * 0.05) * 26;
+      const ty = S.bobber.y + 30;
+      f.x += clamp(tx - f.x, -1, 1) * 46 * dt * f.sp.speed;
+      f.y += clamp(ty - f.y, -1, 1) * 30 * dt;
+      f.dir = tx >= f.x ? 1 : -1;
+    } else {
+      f.state = 'swim';
+      f.x += f.dir * 26 * f.sp.speed * dt;
+      f.y += Math.sin(t * 0.03 + f.phase) * 7 * dt;
+      if (f.x > 1260) f.dir = -1;
+      if (f.x < 350) f.dir = 1;
+      f.y = clamp(f.y, SURFACE + 36, VH - 44);
     }
-    fish.x += fish.vx * fish.dir * dt;
-    fish.y += Math.sin(fish.phase) * 8 * dt;
-    if (fish.x < 360) {
-      fish.x = 360;
-      fish.dir = 1;
-    } else if (fish.x > 1240) {
-      fish.x = 1240;
-      fish.dir = -1;
-    }
-    fish.y = clamp(fish.y, 466, 681);
-  });
-}
-
-function updateEffects(dt) {
-  S.particles = S.particles.filter((p) => {
-    p.life -= dt;
+  }
+  // Particles and ripples
+  for (const p of S.particles) {
     p.x += p.vx * dt;
     p.y += p.vy * dt;
-    p.vy += (p.type === 'coin' ? -4 : 190) * dt;
-    return p.life > 0;
-  });
-  S.ripples = S.ripples.filter((r) => {
-    r.life -= dt;
-    r.r += dt * (26 + r.strength * 16);
-    return r.life > 0;
-  });
-  if (S.messageT > 0) S.messageT = Math.max(0, S.messageT - dt);
-  if (S.catchCard) S.catchCard.t += dt;
-}
-
-function chooseApproachingFish() {
-  if (!S.fish.length) return;
-  const bestIndex = Math.floor(rand() * S.fish.length);
-  fishApproach = bestIndex;
-  const fish = S.fish[bestIndex];
-  fish.state = 'approach';
-  fish.dir = S.bobber.x >= fish.x ? 1 : -1;
-}
-
-function updateWait(dt) {
-  if (nibbleTimer > 0) {
-    nibbleTimer -= dt;
-    if (nibbleTimer <= 0 && S.mode === 'wait') {
-      S.bobber.y = S.aimY;
-      waitTimer = randomRange(0.55, 1.05);
-    }
-  } else {
-    waitTimer -= dt;
-    if (waitTimer <= 0) {
-      if (fishApproach < 0) {
-        chooseApproachingFish();
-        waitTimer = randomRange(1.0, 2.0);
-      } else {
-        startNibble();
-      }
-    }
+    p.vy += 420 * dt;
+    p.life -= dt;
   }
-}
-
-function updateReel(dt) {
-  const fish = S.hooked;
-  if (!fish) {
-    S.mode = 'wait';
-    return;
+  S.particles = S.particles.filter((p) => p.life > 0);
+  for (const r of S.ripples) {
+    r.r += 42 * dt;
+    r.alpha -= 0.5 * dt;
   }
-  fightPulse += dt * 8;
-  surgeTimer -= dt;
-  if (surgeLeft <= 0 && surgeTimer <= 0) {
-    surgeLeft = randomRange(0.45, 1.05);
-    surgeTimer = randomRange(1.8, 3.4);
-    fish.surge = true;
-    makeParticle(S.bobber.x + randomRange(-20, 20), WATER_Y - 5, '#d9ffff', 'splash', 5);
-    addRipple(S.bobber.x, WATER_Y, 0.85);
-  }
-  if (surgeLeft > 0) {
-    surgeLeft -= dt;
-    if (surgeLeft <= 0) fish.surge = false;
-  }
+  S.ripples = S.ripples.filter((r) => r.alpha > 0);
+  if (S.messageT > 0) S.messageT -= dt;
+  if (S.shot) return;
 
-  const reeling = S.mouse.down || spaceHeld || S.keys.Space;
-  const rod = UPGRADES.rod[S.gear.rod] || {};
-  const line = UPGRADES.line[S.gear.line] || {};
-  const rodPower = Number(rod.power) || 0;
-  const lineStrength = Number(line.strength) || 0;
-  const surgeFactor = fish.surge ? 1 : 0;
-
-  if (reeling) {
-    const reelRate = 0.20 + rodPower * 0.009;
-    fish.dist -= reelRate * dt * (0.68 + fish.stamina * 0.4);
-    fish.tension += dt * (0.27 + (Number(fish.sp.strength) || 1) * 0.055 + surgeFactor * 0.30);
-    fish.stamina = Math.max(0, fish.stamina - dt * (0.045 + (1 - surgeFactor) * 0.045));
-    safeSound('reelTick');
-  } else {
-    fish.dist += dt * (fish.surge ? 0.12 : 0.035 + (Number(fish.sp.strength) || 1) * 0.008);
-    fish.tension -= dt * (0.34 + lineStrength * 0.01);
-    fish.stamina = Math.min(1, fish.stamina + dt * (fish.surge ? 0.01 : 0.075));
-  }
-
-  if (fish.surge) {
-    fish.dist += dt * (0.045 + (Number(fish.sp.strength) || 1) * 0.012);
-    if (reeling) fish.tension += dt * 0.17;
-  }
-
-  fish.dist = clamp(fish.dist, 0, 1);
-  fish.tension = clamp(fish.tension, 0, 1.25);
-  const tensionLimit = clamp(0.91 + lineStrength * 0.012, 0.91, 1);
-  if (fish.tension >= tensionLimit) {
-    snapLine();
-    return;
-  }
-  if (fish.dist <= 0) landFish();
-}
-
-function gameUpdate(dt) {
-  updateEffects(dt);
-  updateFish(dt);
-
-  if (shotMode) {
-    shotClock += dt;
-    return;
-  }
-
+  // Day clock runs while fishing, pauses in panels and on the title.
   if (['aim', 'cast', 'wait', 'bite', 'reel', 'caught'].includes(S.mode)) {
-    S.dayT = clamp(S.dayT + dt / DAY_LENGTH_SEC, 0, 1);
+    S.dayClock += dt;
+    S.dayT = clamp(S.dayClock / DAY_LENGTH_SEC, 0, 1);
     if (S.dayT >= 1 && S.mode !== 'caught') {
-      endDay();
+      S.mode = 'dayend';
+      S.bobber.active = false;
+      S.hooked = null;
+      say('Dusk settles over the cove.');
       return;
     }
   }
 
-  if (S.mode === 'aim') {
-    if (S.charging || spaceHeld || S.mouse.down) {
-      S.charging = true;
-      S.power += S.powerDir * dt * 0.9;
-      if (S.power >= 1) {
-        S.power = 1;
-        S.powerDir = -1;
-      } else if (S.power <= 0) {
-        S.power = 0;
-        S.powerDir = 1;
+  if (S.mode === 'aim' && S.charging) {
+    S.power += S.powerDir * dt * 1.15;
+    if (S.power >= 1) { S.power = 1; S.powerDir = -1; }
+    if (S.power <= 0) { S.power = 0; S.powerDir = 1; }
+  }
+
+  if (S.mode === 'cast' && S.castAnim) {
+    const a = S.castAnim;
+    a.t += dt;
+    const k = clamp(a.t / a.dur, 0, 1);
+    S.bobber.x = mix(a.fromX, a.toX, k);
+    S.bobber.y = mix(a.fromY, a.toY, k) - Math.sin(k * Math.PI) * 130;
+    S.bobber.active = true;
+    if (k >= 1) {
+      S.bobber.y = a.toY;
+      splash(S.bobber.x, SURFACE + 2, 14);
+      sfx.splash();
+      S.castAnim = null;
+      beginWait();
+    }
+  }
+
+  if (S.mode === 'wait' && S.wait) {
+    S.wait.timer -= dt;
+    if (S.wait.timer <= 0) {
+      if (S.wait.nibbles < 2 && Math.random() < 0.75) {
+        S.wait.nibbles += 1;
+        S.wait.timer = rand(0.7, 1.6);
+        S.ripples.push({ x: S.bobber.x, y: SURFACE + 4, r: 6, alpha: 0.5 });
+        say('A nibble… wait for it.', 1.1);
+      } else {
+        S.mode = 'bite';
+        S.wait.biteWindow = 0.95;
+        splash(S.bobber.x, SURFACE + 2, 20);
+        sfx.bite();
       }
     }
-  } else if (S.mode === 'cast') {
-    S.castT += dt;
-    const duration = 0.62;
-    const f = clamp(S.castT / duration, 0, 1);
-    const startX = 320;
-    const startY = WATER_Y - 18;
-    const endX = S.aimX;
-    const endY = S.aimY;
-    S.bobber.x = lerp(startX, endX, f);
-    S.bobber.y = lerp(startY, endY, f) - Math.sin(f * Math.PI) * 100;
-    if (f >= 1) landCast();
-  } else if (S.mode === 'wait') {
-    updateWait(dt);
-  } else if (S.mode === 'bite') {
-    S.biteTimer -= dt;
-    if (S.biteTimer <= 0) loseBite();
-  } else if (S.mode === 'reel') {
-    updateReel(dt);
-  } else if (S.mode === 'caught') {
-    if (S.catchCard) S.catchCard.t += 0;
+  }
+
+  if (S.mode === 'bite' && S.wait) {
+    S.wait.biteWindow -= dt;
+    if (S.wait.biteWindow <= 0) {
+      S.bobber.active = false;
+      S.wait = null;
+      S.mode = 'aim';
+      say('Too slow — it slipped away.');
+    }
+  }
+
+  if (S.mode === 'reel' && S.hooked) {
+    const h = S.hooked;
+    const lineBonus = UPGRADES.line[S.gear.line].strength;
+    h.surgeT -= dt;
+    if (h.surgeT <= 0) {
+      h.surging = rand(0.5, 1.1);
+      h.surgeT = rand(1.1, 2.4) / (0.6 + h.sp.strength);
+      splash(h.x, SURFACE + 2, 12);
+    }
+    const surging = h.surging > 0;
+    if (surging) h.surging -= dt;
+    const holding = S.mouse.down || S.keys[' '];
+    if (holding) {
+      h.dist -= dt * (0.16 + (1 - h.sp.strength) * 0.1);
+      h.tension += dt * (surging ? 0.85 : 0.34) * (0.7 + h.sp.strength);
+      h.stamina -= dt * (surging ? 0.05 : 0.22);
+      h.reelTickT -= dt;
+      if (h.reelTickT <= 0) { sfx.reelTick(); h.reelTickT = 0.09; }
+    } else {
+      h.tension -= dt * 0.85;
+      h.dist += dt * (surging ? 0.14 * h.sp.strength + 0.05 : 0.015);
+      h.stamina += dt * 0.03;
+    }
+    h.tension = clamp(h.tension, 0, 1.15);
+    h.dist = clamp(h.dist, 0, 1.05);
+    h.x = mix(392, 1180, h.dist);
+    h.y = clamp(h.y + Math.sin(t * 0.11) * 22 * dt + (surging ? -14 * dt : 8 * dt), SURFACE + 16, VH - 80);
+    if (h.tension >= 1 + lineBonus * 0.55) {
+      sfx.snap();
+      loseFish('The line snapped! Ease off during surges.');
+      return;
+    }
+    if (h.dist >= 1.04) {
+      loseFish('It ran to deep water and shook the hook.');
+      return;
+    }
+    if (h.dist <= 0.02 || h.stamina <= 0) {
+      if (h.dist > 0.35 && h.stamina <= 0) h.dist = Math.max(0.02, h.dist - dt * 0.5);
+      else landFish();
+    }
   }
 }
 
-function virtualEvent(event) {
-  const pos = pointerPosition(event);
-  S.mouse.x = pos.x;
-  S.mouse.y = pos.y;
+// ---------- input ----------
+function toVirtual(e) {
+  const rect = canvas.getBoundingClientRect();
+  const scale = Math.min(rect.width / VW, rect.height / VH);
+  const ox = (rect.width - VW * scale) / 2;
+  const oy = (rect.height - VH * scale) / 2;
+  return {
+    x: (e.clientX - rect.left - ox) / scale,
+    y: (e.clientY - rect.top - oy) / scale,
+  };
 }
 
-function spotAt(x, y) {
-  if (y < 50 || y > 108) return -1;
-  const index = Math.floor((x - 24) / 150);
-  return index >= 0 && index < 3 && x >= 24 + index * 150 && x <= 164 + index * 150 ? index : -1;
-}
-
-function shopRowAt(x, y) {
-  if (!Array.isArray(SHOP_ROWS)) return -1;
-  return SHOP_ROWS.findIndex((row, index) => {
-    const ry = Number(row.y ?? (220 + index * 92));
-    const rx = Number(row.x ?? 280);
-    const rw = Number(row.w ?? row.width ?? 720);
-    const rh = Number(row.h ?? row.height ?? 76);
-    return x >= rx && x <= rx + rw && y >= ry && y <= ry + rh;
-  });
-}
-
-function gearKeyFromRow(row, index) {
-  const value = String(row?.gear ?? row?.key ?? row?.id ?? row?.type ?? '').toLowerCase();
-  if (value.includes('rod')) return 'rod';
-  if (value.includes('bait')) return 'bait';
-  if (value.includes('line')) return 'line';
-  return ['rod', 'bait', 'line'][index] || null;
-}
-
-function buyGear(key) {
-  if (!key || !UPGRADES[key]) return;
-  const nextTier = S.gear[key] + 1;
-  const tiers = UPGRADES[key];
-  if (nextTier >= tiers.length) {
-    setMessage('That gear is fully upgraded.', 1.5);
-    safeSound('ui');
-    return;
-  }
-  const upgrade = tiers[nextTier];
-  const cost = Number(upgrade.cost) || 0;
-  if (S.coins < cost) {
-    setMessage('Not enough coins yet.', 1.5);
-    safeSound('ui');
-    return;
-  }
-  S.coins -= cost;
-  S.gear[key] = nextTier;
-  setMessage(`${upgrade.name} purchased!`, 1.7);
-  safeSound('coin');
-}
-
-function handleClick(x, y) {
-  unlockAudio();
+function press(x, y) {
+  sfx.unlock();
+  sfx.startAmbience();
+  if (S.shot) return;
   if (S.mode === 'title') {
-    const index = spotAt(x, y);
-    if (index >= 0) S.spot = index;
-    startGame();
+    S.mode = 'aim';
+    say('Aim over the water, hold to charge.');
     return;
   }
-
   if (S.mode === 'dayend') {
-    nextDay();
+    S.day += 1;
+    S.dayClock = 0;
+    S.dayT = 0.04;
+    S.mode = 'aim';
+    say(`Day ${S.day}. The cove wakes up.`);
     return;
   }
-
   if (S.mode === 'caught') {
-    advanceAfterCatch();
+    S.catchCard = null;
+    S.mode = S.dayT >= 1 ? 'dayend' : 'aim';
     return;
   }
-
   if (S.mode === 'shop') {
-    if (y < 115 && x > 1110) {
-      closeOverlay();
-      return;
-    }
-    const rowIndex = shopRowAt(x, y);
-    if (rowIndex >= 0) {
-      buyGear(gearKeyFromRow(SHOP_ROWS[rowIndex], rowIndex));
-      return;
+    for (const row of SHOP_ROWS) {
+      if (x >= row.x && x <= row.x + row.w && y >= row.y && y <= row.y + row.h) {
+        buyGear(row.gear);
+        return;
+      }
     }
     return;
   }
-
-  if (S.mode === 'log' || S.mode === 'help') {
-    if (y < 120 && x > 1110) closeOverlay();
-    return;
+  if (S.mode === 'log' || S.mode === 'help') return;
+  // Spot tabs
+  if (y >= 82 && y <= 118) {
+    for (let i = 0; i < 3; i++) {
+      const tx = 24 + i * 154;
+      if (x >= tx && x <= tx + 142 && S.mode === 'aim') {
+        S.spot = i;
+        sfx.ui();
+        say(`${SPOTS[i].name} — ${SPOTS[i].desc}`);
+        return;
+      }
+    }
   }
-
-  const index = spotAt(x, y);
-  if (index >= 0 && (S.mode === 'aim' || S.mode === 'wait')) {
-    S.spot = index;
-    setMessage(SPOTS[index].name, 1.3);
-    safeSound('ui');
-    return;
-  }
-
-  if (S.mode === 'bite') {
-    hookFish();
-  } else if (S.mode === 'aim') {
+  if (S.mode === 'aim') {
     S.charging = true;
-    S.mouse.down = true;
+    S.power = 0;
     S.powerDir = 1;
-  } else if (S.mode === 'reel') {
-    S.mouse.down = true;
+  } else if (S.mode === 'bite') {
+    hookFish();
+  } else if (S.mode === 'wait') {
+    S.bobber.active = false;
+    S.wait = null;
+    S.mode = 'aim';
+    say('You spooked it. Patience…');
   }
 }
 
-function onPointerDown(event) {
-  event.preventDefault();
-  virtualEvent(event);
-  canvas.setPointerCapture?.(event.pointerId);
-  handleClick(S.mouse.x, S.mouse.y);
+function release() {
+  if (S.shot) return;
+  if (S.mode === 'aim' && S.charging) startCast();
 }
 
-function onPointerUp(event) {
-  virtualEvent(event);
-  if (S.mode === 'aim' && S.charging) {
-    S.mouse.down = false;
-    castLine();
-  } else {
-    S.mouse.down = false;
-  }
-}
+canvas.addEventListener('pointermove', (e) => {
+  const p = toVirtual(e);
+  S.mouse.x = p.x;
+  S.mouse.y = p.y;
+  S.aimX = clamp(p.x, 380, 1240);
+  S.aimY = clamp(p.y, SURFACE + 18, VH - 24);
+});
+canvas.addEventListener('pointerdown', (e) => {
+  const p = toVirtual(e);
+  S.mouse.down = true;
+  S.aimX = clamp(p.x, 380, 1240);
+  S.aimY = clamp(p.y, SURFACE + 18, VH - 24);
+  press(p.x, p.y);
+});
+window.addEventListener('pointerup', () => {
+  S.mouse.down = false;
+  release();
+});
 
-canvas.addEventListener('pointermove', virtualEvent);
-canvas.addEventListener('pointerdown', onPointerDown);
-canvas.addEventListener('pointerup', onPointerUp);
-canvas.addEventListener('pointercancel', onPointerUp);
-
-function onKeyDown(event) {
-  const key = event.key.length === 1 ? event.key.toLowerCase() : event.key;
-  if ([' ', 'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'].includes(event.key)) event.preventDefault();
-  S.keys[event.key] = true;
-  if (event.repeat) return;
-  unlockAudio();
-
-  if (event.key === 'Escape') {
-    if (['shop', 'log', 'help'].includes(S.mode)) closeOverlay();
-    else if (S.mode === 'aim') openOverlay('help');
-    return;
-  }
-
-  if (key === 'm') {
-    S.muted = !S.muted;
-    if (!S.muted) unlockAudio();
-    return;
-  }
-
-  if (S.mode === 'title') {
-    if (key === '1' || key === '2' || key === '3') S.spot = Number(key) - 1;
-    else if (key === 'Enter' || event.key === ' ') startGame();
-    else if (key === 's') openOverlay('shop');
-    else if (key === 'l') openOverlay('log');
-    else if (key === 'h') openOverlay('help');
-    return;
-  }
-
-  if (S.mode === 'dayend') {
-    if (event.key === 'Enter' || event.key === ' ') nextDay();
-    return;
-  }
-
-  if (S.mode === 'caught') {
-    if (event.key === 'Enter' || event.key === ' ') advanceAfterCatch();
-    return;
-  }
-
-  if (S.mode === 'shop') {
-    if (key === 'r') buyGear('rod');
-    else if (key === 'b') buyGear('bait');
-    else if (key === 'n') buyGear('line');
-    else if (event.key === 'Enter') closeOverlay();
-    return;
-  }
-
-  if (S.mode === 'log' || S.mode === 'help') {
-    if (event.key === 'Enter') closeOverlay();
-    return;
-  }
-
-  if (key === '1' || key === '2' || key === '3') {
-    S.spot = Number(key) - 1;
-    setMessage(SPOTS[S.spot].name, 1.3);
-    safeSound('ui');
-    return;
-  }
-  if (key === 's') {
-    openOverlay('shop');
-    return;
-  }
-  if (key === 'l') {
-    openOverlay('log');
-    return;
-  }
-  if (key === 'h') {
-    openOverlay('help');
-    return;
-  }
-
-  if (event.key === ' ' || event.key === 'Enter') {
+S.keys = {};
+window.addEventListener('keydown', (e) => {
+  const key = e.key.toLowerCase();
+  if (e.repeat) return;
+  S.keys[key] = true;
+  sfx.unlock();
+  sfx.startAmbience();
+  if (S.shot) return;
+  if (key === 'enter' && S.mode === 'title') press(640, 360);
+  else if (key === ' ') {
+    e.preventDefault();
+    press(S.aimX, S.aimY);
+  } else if (key === '1' || key === '2' || key === '3') {
     if (S.mode === 'aim') {
-      spaceHeld = true;
-      S.charging = true;
-      S.powerDir = 1;
-    } else if (S.mode === 'bite') {
-      hookFish();
-    } else if (S.mode === 'reel') {
-      spaceHeld = true;
+      S.spot = Number(key) - 1;
+      say(`${SPOTS[S.spot].name} — ${SPOTS[S.spot].desc}`);
     }
+  } else if (key === 's') openOverlay('shop');
+  else if (key === 'l') openOverlay('log');
+  else if (key === 'h') openOverlay('help');
+  else if (key === 'm') {
+    S.muted = !S.muted;
+    sfx.setMuted(S.muted);
+    say(S.muted ? 'Sound off.' : 'Sound on.');
+  } else if (key === 'escape') {
+    if (['shop', 'log', 'help'].includes(S.mode)) S.mode = S.prevMode;
   }
-}
+});
+window.addEventListener('keyup', (e) => {
+  const key = e.key.toLowerCase();
+  S.keys[key] = false;
+  if (key === ' ') release();
+});
 
-function onKeyUp(event) {
-  S.keys[event.key] = false;
-  if (event.key === ' ' || event.key === 'Enter') {
-    if (S.mode === 'aim' && S.charging) castLine();
-    spaceHeld = false;
-  }
-}
-
-window.addEventListener('keydown', onKeyDown);
-window.addEventListener('keyup', onKeyUp);
-
-function configureShot() {
-  const params = new URLSearchParams(window.location.search);
-  shotMode = params.get('shot');
-  if (!shotMode) return;
-  shotSeed = Number(params.get('seed')) || 1;
-  setSeed(shotSeed);
-  S.spot = 2;
-  S.day = 1;
-  S.coins = 86;
-  S.gear = { rod: 0, bait: 0, line: 0 };
-  S.dayT = 0.72;
-  fillAmbientFish(7);
-
-  if (shotMode === 'title') {
+// ---------- shot staging (maker screenshots) ----------
+function stageShot(name) {
+  S.shot = name;
+  spawnAmbient();
+  if (name === 'title') {
     S.mode = 'title';
     S.dayT = 0.72;
-  } else if (shotMode === 'play') {
+    S.spot = 2;
+  } else if (name === 'play') {
     S.mode = 'wait';
     S.dayT = 0.35;
-    S.bobber = { x: 900, y: 520, active: true };
-    S.aimX = 900;
-    S.aimY = 520;
-    S.fish = SPECIES.slice(0, 5).map((sp, i) =>
-      makeFish(sp, 700 + i * 88, 520 + (i % 3) * 48, { size: 1, dir: i % 2 ? -1 : 1 })
-    );
-    waitTimer = 4;
-  } else if (shotMode === 'reel') {
+    S.spot = 2;
+    S.coins = 86;
+    S.bobber = { x: 902, y: 528, active: true };
+    S.wait = { sp: SPECIES[5], timer: 99, nibbles: 0, phase: 'approach', biteWindow: 0 };
+    S.fish[0].sp = SPECIES[5];
+    S.fish[0].state = 'approach';
+    S.fish[0].x = 830;
+    S.fish[0].y = 566;
+  } else if (name === 'reel') {
     S.mode = 'reel';
     S.dayT = 0.8;
-    const sp = SPECIES.find((item) => item.rarity >= 3) || SPECIES[0];
-    S.hooked = { sp, kg: (sp.minKg + sp.maxKg) / 2, dist: 0.54, tension: 0.55, stamina: 0.66, surge: true };
-    S.bobber = { x: 805, y: WATER_Y - 4, active: true };
-    S.fish = [makeFish(sp, 810, 527, { state: 'swim', size: 1.3 })];
-    S.ripples.push({ x: 805, y: WATER_Y, r: 22, life: 0.6, strength: 1 });
-    makeParticle(810, WATER_Y - 3, '#d7ffff', 'splash', 8);
-  } else if (shotMode === 'catch') {
+    S.spot = 2;
+    S.coins = 86;
+    S.hooked = {
+      sp: SPECIES[7], kg: 3.4, price: 96, dist: 0.52, tension: 0.55,
+      stamina: 0.6, x: 800, y: SURFACE + 14, surgeT: 9, surging: 0, reelTickT: 0,
+    };
+    splash(800, SURFACE + 2, 18);
+  } else if (name === 'catch') {
     S.mode = 'caught';
     S.dayT = 0.65;
-    const sp = SPECIES.find((item) => item.rarity === 4) || SPECIES[SPECIES.length - 1];
-    const kg = Math.round((sp.minKg + sp.maxKg) * 50) / 100;
-    const price = Math.round((Number(sp.price) || 0) * kg);
-    S.catchCard = { sp, kg, price, rarity: sp.rarity, t: 1 };
-    S.caught = [{ name: sp.name, kg, price, rarity: sp.rarity, sp }];
-    S.coins += price;
-    S.bobber = { x: 490, y: WATER_Y - 22, active: true };
-    makeParticle(490, 285, '#ffe9a0', 'sparkle', 22);
-  } else if (shotMode === 'shop') {
+    S.spot = 2;
+    S.coins = 334;
+    S.caught = [{ sp: SPECIES[7], name: SPECIES[7].name, kg: 5.9, price: 248, rarity: 4, day: 1 }];
+    S.catchCard = { sp: SPECIES[7], kg: 5.9, price: 248 };
+    sparkle(640, 262, 30);
+  } else if (name === 'shop') {
     S.mode = 'shop';
-    S.prevMode = 'title';
-    S.dayT = 0.42;
+    S.prevMode = 'aim';
+    S.dayT = 0.5;
     S.coins = 420;
     S.gear = { rod: 1, bait: 1, line: 0 };
   }
 }
 
-configureShot();
-
-function updateAimTarget() {
-  if (S.mode !== 'aim' || !S.mouse.down) {
-    if (S.mode === 'aim') {
-      S.aimX = clamp(S.mouse.x, 380, 1240);
-      S.aimY = clamp(S.mouse.y, 445, 690);
-    }
-    return;
-  }
-  S.aimX = clamp(S.mouse.x, 380, 1240);
-  S.aimY = clamp(S.mouse.y, 445, 690);
+// ---------- boot and loop ----------
+function resize() {
+  const dpr = Math.min(2, window.devicePixelRatio || 1);
+  canvas.width = Math.floor(window.innerWidth * dpr);
+  canvas.height = Math.floor(window.innerHeight * dpr);
 }
+window.addEventListener('resize', resize);
+resize();
+spawnAmbient();
 
-function render(time) {
-  const rect = canvas.getBoundingClientRect();
-  const cssW = rect.width;
-  const cssH = rect.height;
-  ctx.setTransform(pixelRatio, 0, 0, pixelRatio, 0, 0);
-  ctx.clearRect(0, 0, cssW, cssH);
-  const cssScale = Math.min(cssW / VW, cssH / VH);
-  const ox = (cssW - VW * cssScale) / 2;
-  const oy = (cssH - VH * cssScale) / 2;
-  ctx.fillStyle = '#081a27';
-  ctx.fillRect(0, 0, cssW, cssH);
-  ctx.setTransform(pixelRatio * cssScale, 0, 0, pixelRatio * cssScale, pixelRatio * ox, pixelRatio * oy);
-  drawScene(ctx, S, time);
-}
+const params = new URLSearchParams(window.location.search);
+if (params.get('shot')) stageShot(params.get('shot'));
+window.__game = S;
 
-let lastStamp = 0;
-function loop(stamp) {
-  const dt = lastStamp ? clamp((stamp - lastStamp) / 1000, 0, 0.05) : 0;
-  lastStamp = stamp;
-  frameTime += dt;
-  updateAimTarget();
-
-  if (shotMode) {
-    shotClock += dt;
-    updateEffects(dt);
-    updateFish(dt * 0.35);
-  } else {
-    gameUpdate(dt);
-  }
-
-  render(frameTime);
+let last = performance.now();
+function loop(now) {
+  const dt = clamp((now - last) / 1000, 0, 0.05);
+  last = now;
+  update(dt, now / 16.7);
+  const scale = Math.min(canvas.width / VW, canvas.height / VH);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.fillStyle = '#0b1626';
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.setTransform(scale, 0, 0, scale, (canvas.width - VW * scale) / 2, (canvas.height - VH * scale) / 2);
+  drawScene(ctx, S, now / 16.7);
   requestAnimationFrame(loop);
 }
-
 requestAnimationFrame(loop);
