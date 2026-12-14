@@ -1,3 +1,12 @@
+// Lantern Cove entrypoint, adapted by the build agent from the kit starter.
+// The game itself lives in game/ as plain static files; this program packages
+// game/ and screenshots/ and writes the dossier the judge reads. Entry notes:
+// - Title: Lantern Cove, a harbour fishing game with day/night cycle.
+// - The dossier builder below is the kit library; entry metadata is ours.
+const ENTRY_TITLE = "Lantern Cove";
+const ENTRY_TAGLINE = "Cast, wait for the bite, and land the catch before dark.";
+void ENTRY_TITLE;
+void ENTRY_TAGLINE;
 // A working best-game-01 entry (Node 22, standard library only): the game is this directory's
 // game/ folder, plain static files a desktop browser loads offline (game/index.html and its ES
 // modules, no library and no network request), and the program hands it in. It copies game/ and
