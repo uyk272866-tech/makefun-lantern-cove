@@ -515,12 +515,15 @@ function drawDock(ctx) {
 }
 
 function rodTip(S) {
-  const tension = S.hooked ? clamp(S.hooked.tension || 0, 0, 1) : 0;
-  const hooked = S.mode === 'reel' || S.mode === 'caught';
-  return {
-    x: 294 + (hooked ? 31 * tension : 0),
-    y: 325 + (hooked ? 34 * tension : 0)
-  };
+  const tension = clamp(S.hooked ? S.hooked.tension : 0, 0, 1);
+  let x = mix(415, 455, tension);
+  let y = mix(215, 285, tension);
+  if (S.mode === 'aim' && S.charging) {
+    const pull = clamp(S.power, 0, 1);
+    x -= 38 * pull;
+    y += 18 * pull;
+  }
+  return { x, y };
 }
 
 function drawFisherman(ctx, S, t) {
@@ -587,18 +590,67 @@ function drawFisherman(ctx, S, t) {
   ctx.arc(275, 326, 5, 0, TAU);
   ctx.fill();
 
-  const tip = rodTip(S);
-  ctx.strokeStyle = '#443b31';
-  ctx.lineWidth = 5;
+  const rodBase = { x: 274, y: 326 };
+  const rodEnd = rodTip(S);
+  const rodTension = clamp(S.hooked ? S.hooked.tension : 0, 0, 1);
+  const rodCtrl = {
+    x: (rodBase.x + rodEnd.x) / 2 + 8 * rodTension,
+    y: (rodBase.y + rodEnd.y) / 2 + 28 * rodTension
+  };
+  const rodMid = {
+    x: (rodBase.x + rodEnd.x) / 2 + (rodCtrl.x - (rodBase.x + rodEnd.x) / 2) / 2,
+    y: (rodBase.y + rodEnd.y) / 2 + (rodCtrl.y - (rodBase.y + rodEnd.y) / 2) / 2
+  };
+
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
   ctx.beginPath();
-  ctx.moveTo(274, 326);
-  ctx.quadraticCurveTo(286 + tension * 12, 309 + tension * 17, tip.x, tip.y);
+  ctx.moveTo(rodBase.x, rodBase.y);
+  ctx.quadraticCurveTo(rodCtrl.x, rodCtrl.y, rodEnd.x, rodEnd.y);
+  ctx.strokeStyle = '#241b16';
+  ctx.lineWidth = 6;
   ctx.stroke();
-  ctx.strokeStyle = '#b3986c';
-  ctx.lineWidth = 1.5;
+
   ctx.beginPath();
-  ctx.moveTo(274, 326);
-  ctx.quadraticCurveTo(286 + tension * 12, 309 + tension * 17, tip.x, tip.y);
+  ctx.moveTo(rodBase.x, rodBase.y);
+  ctx.lineTo(rodMid.x, rodMid.y);
+  ctx.strokeStyle = '#4a3020';
+  ctx.lineWidth = 4;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(rodMid.x, rodMid.y);
+  ctx.quadraticCurveTo(rodCtrl.x, rodCtrl.y, rodEnd.x, rodEnd.y);
+  ctx.strokeStyle = '#4a3020';
+  ctx.lineWidth = 2.5;
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(rodBase.x, rodBase.y - 1);
+  ctx.quadraticCurveTo(rodCtrl.x - 1, rodCtrl.y - 2, rodEnd.x, rodEnd.y);
+  ctx.strokeStyle = '#c99a60';
+  ctx.lineWidth = 2;
+  ctx.stroke();
+
+  for (const t of [0.28, 0.48, 0.68, 0.84]) {
+    const u = 1 - t;
+    const gx = u * u * rodBase.x + 2 * u * t * rodCtrl.x + t * t * rodEnd.x;
+    const gy = u * u * rodBase.y + 2 * u * t * rodCtrl.y + t * t * rodEnd.y;
+    const angle = Math.atan2(rodEnd.y - rodBase.y, rodEnd.x - rodBase.x);
+    ctx.beginPath();
+    ctx.ellipse(gx, gy, 4, 2, angle, 0, Math.PI * 2);
+    ctx.strokeStyle = '#241b16';
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+  }
+
+  ctx.beginPath();
+  ctx.arc(282, 331, 7, 0, Math.PI * 2);
+  ctx.fillStyle = '#3a2920';
+  ctx.fill();
+  ctx.strokeStyle = '#c99a60';
+  ctx.lineWidth = 2;
   ctx.stroke();
 
   ctx.restore();
